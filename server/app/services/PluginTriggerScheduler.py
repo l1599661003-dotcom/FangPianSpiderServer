@@ -185,6 +185,9 @@ class PluginTriggerScheduler:
             return
 
         params = self._decode_json(rule.get("params_json"))
+        # 建联到期抓号是后台自己排的，不切前台、不弹建联窗口。
+        if str(rule.get("action") or "") == "pgy.outreach_due_fetch":
+            params["_foreground"] = False
         try:
             result = await self.plugin_service.create_batch({
                 "action": rule["action"],
