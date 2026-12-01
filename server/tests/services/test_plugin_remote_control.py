@@ -111,7 +111,7 @@ class PluginRemoteControlServiceTests(unittest.TestCase):
                     "device_id": "device-123456",
                     "browser_type": "Chrome",
                     "browser_version": "1",
-                    "extension_version": "0.0.43",
+                    "extension_version": "0.1.0",
                 },
                 "127.0.0.1",
             )
@@ -128,13 +128,18 @@ class PluginRemoteControlServiceTests(unittest.TestCase):
         service.employee_dao = mock.Mock()
         service.employee_dao.fetch_one = mock.AsyncMock(return_value={"id": 12})
 
+        async def computer(_employee_id):
+            return None
+
+        service._resolve_department_computer_id = computer
+
         result = asyncio.run(
             service.register(
                 {
                     "device_id": "device-123456",
                     "browser_type": "Chrome",
                     "browser_version": "1",
-                    "extension_version": "0.0.43",
+                    "extension_version": "0.1.0",
                     "tianji_employee_id": 12,
                 },
                 "127.0.0.1",
@@ -144,6 +149,63 @@ class PluginRemoteControlServiceTests(unittest.TestCase):
         self.assertTrue(result["created"])
         self.assertEqual(client_dao.inserted["admin_id"], 12)
         self.assertEqual(client_dao.inserted["status"], 1)
+
+
+    def test_register_rejects_version_below_minimum(self):
+        service = self._service()
+        client_dao = FakeClientDao()
+        service.client_dao = client_dao
+
+        async def no_employee(_data):
+            return 0
+
+        service._resolve_tianji_employee_id = no_employee
+
+        with self.assertRaises(PermissionError):
+            asyncio.run(
+                service.register(
+                    {
+                        "device_id": "device-old",
+                        "browser_type": "Chrome",
+                        "browser_version": "120",
+                        "extension_version": "0.0.99",
+                    },
+                    "127.0.0.1",
+                )
+            )
+        self.assertIsNone(client_dao.inserted)
+
+    def test_register_new_instance_uses_department_computer(self):
+        service = self._service()
+        client_dao = FakeClientDao()
+        service.client_dao = client_dao
+
+        async def employee(_data):
+            return 12
+
+        async def computer(employee_id):
+            self.assertEqual(employee_id, 12)
+            return 7
+
+        service._resolve_tianji_employee_id = employee
+        service._resolve_department_computer_id = computer
+
+        result = asyncio.run(
+            service.register(
+                {
+                    "device_id": "device-new",
+                    "browser_type": "Chrome",
+                    "browser_version": "120",
+                    "extension_version": "0.1.0",
+                    "tianji_employee_id": 12,
+                },
+                "127.0.0.1",
+            )
+        )
+
+        self.assertTrue(result["created"])
+        self.assertEqual(client_dao.inserted["computer_id"], 7)
+        self.assertEqual(client_dao.inserted["admin_id"], 12)
 
     def test_update_account_context_enables_logged_in_browser(self):
         service = self._service()

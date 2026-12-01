@@ -84,6 +84,8 @@ DEFAULT_UPGRADE_CONFIG = {
 }
 UPGRADE_NOTIFY_CONCURRENCY = 20
 MAX_UPGRADE_PACKAGE_BYTES = 200 * 1024 * 1024
+# 低于这个版本的插件不再登记成新实例，列表里也不再出现。
+MIN_EXTENSION_VERSION = "0.1.0"
 
 
 class PluginRemoteControlService:
@@ -98,6 +100,7 @@ class PluginRemoteControlService:
         self.blogger_dao = MySQLBaseDAO("fp_spider_blogger")
         self.client_account_dao = MySQLBaseDAO("fp_plugin_client_account")
         self.employee_dao = MySQLBaseDAO("fp_employee")
+        self.computer_dao = MySQLBaseDAO("fp_spider_computer")
 
     @staticmethod
     def _hash_token(token: str) -> str:
@@ -244,6 +247,71 @@ class PluginRemoteControlService:
         )
         return int(employee["id"]) if employee else 0
 
+    async def _resolve_department_computer_id(self, employee_id: int) -> Optional[int]:
+        """新实例默认分组跟所属部门走，已有实例不在这里改。
+
+        一个员工目前只挂一个部门。部门名和电脑分组同名时直接复用，
+        没有同名分组才建一条，分组名有唯一键。
+        """
+        employee_id = self._positive_int(employee_id)
+        if not employee_id:
+            return None
+
+        department = await self.employee_dao.fetch_one(
+            """
+            SELECT d.department_name
+            FROM fp_department_employee_mappings m
+            INNER JOIN fp_department d ON d.id = m.dept_id AND d.delete_time = 0
+            WHERE m.employee_id = :employee_id
+              AND d.department_name IS NOT NULL
+              AND d.department_name <> ''
+            ORDER BY m.dept_id ASC
+            LIMIT 1
+            """,
+            {"employee_id": employee_id},
+        )
+        department_name = str((department or {}).get("department_name") or "").strip()
+        if not department_name:
+            return None
+
+        computer = await self.computer_dao.fetch_one(
+            """
+            SELECT id
+            FROM fp_spider_computer
+            WHERE computer_name = :computer_name
+            LIMIT 1
+            """,
+            {"computer_name": department_name},
+        )
+        if computer:
+            return int(computer["id"])
+
+        now = datetime.now()
+        try:
+            computer_id = await self.computer_dao.insert({
+                "computer_name": department_name,
+                "description": "按所属部门自动创建",
+                "status": 1,
+                "create_user": 0,
+                "create_time": now,
+                "update_time": now,
+            })
+        except Exception as exc:
+            logger.warning(
+                f"按部门创建电脑分组失败，改为复用已有分组: department={department_name}, error={exc}"
+            )
+            computer = await self.computer_dao.fetch_one(
+                """
+                SELECT id
+                FROM fp_spider_computer
+                WHERE computer_name = :computer_name
+                LIMIT 1
+                """,
+                {"computer_name": department_name},
+            )
+            return int(computer["id"]) if computer else None
+        return int(computer_id) if computer_id else None
+
     async def _find_reinstall_claim_candidate(
         self, data: Dict[str, Any], ip_address: str
     ) -> Optional[Dict[str, Any]]:
@@ -286,12 +354,19 @@ class PluginRemoteControlService:
 
     async def register(self, data: Dict[str, Any], ip_address: str) -> Dict[str, Any]:
         device_id = data["device_id"]
+        extension_version = str(data.get("extension_version") or "").strip()
         existing = await self.client_dao.fetch_one(
             "SELECT * FROM fp_spider_client WHERE device_id = :device_id LIMIT 1",
             {"device_id": device_id},
         )
         now = datetime.now()
         raw_token = data.get("client_token") or ""
+        if not existing and self._version_lt(extension_version, MIN_EXTENSION_VERSION):
+            logger.info(
+                f"Plugin register rejected: version {extension_version or '-'} "
+                f"is below {MIN_EXTENSION_VERSION}, device={device_id}"
+            )
+            raise PermissionError(f"插件版本低于 {MIN_EXTENSION_VERSION}，不再登记")
         if existing:
             stored_hash = existing.get("client_token_hash") or ""
             if not raw_token or not hmac.compare_digest(stored_hash, self._hash_token(raw_token)):
@@ -299,7 +374,7 @@ class PluginRemoteControlService:
             update = {
                 "browser_type": data.get("browser_type", "Unknown"),
                 "browser_version": data.get("browser_version", ""),
-                "extension_version": data.get("extension_version", ""),
+                "extension_version": extension_version,
                 "ip_address": ip_address,
                 "last_heartbeat": now,
                 "update_time": now,
@@ -327,7 +402,7 @@ class PluginRemoteControlService:
                     "is_online": 0,
                     "browser_type": browser_type,
                     "browser_version": data.get("browser_version", ""),
-                    "extension_version": data.get("extension_version", ""),
+                    "extension_version": extension_version,
                     "client_token_hash": self._hash_token(raw_token),
                     "last_heartbeat": now,
                     "update_time": now,
@@ -343,6 +418,7 @@ class PluginRemoteControlService:
                 return self._registration_response(await self.get_client(candidate["id"]), raw_token, False)
 
         instance_name = f"{browser_type}-{device_id[-6:].upper()}"
+        computer_id = await self._resolve_department_computer_id(employee_id)
         client_id = await self.client_dao.insert({
             "client_name": instance_name,
             "plugin_instance_name": instance_name,
@@ -351,10 +427,10 @@ class PluginRemoteControlService:
             "admin_id": employee_id or None,
             "status": 1 if employee_id else 0,
             "is_online": 0,
-            "computer_id": None,
+            "computer_id": computer_id,
             "browser_type": browser_type,
             "browser_version": data.get("browser_version", ""),
-            "extension_version": data.get("extension_version", ""),
+            "extension_version": extension_version,
             "client_token_hash": self._hash_token(raw_token),
             "last_heartbeat": now,
             "create_time": now,
